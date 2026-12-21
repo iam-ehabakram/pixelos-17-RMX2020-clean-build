@@ -12,7 +12,16 @@
 # started with --privileged for that to be possible at all.
 set -eo pipefail
 mkdir -p /artifacts /out
-export OUT_DIR=/out
+# Android 17 has two problems with an OUT_DIR outside the source tree, and both
+# hit us: siso cannot load its starlark config when OUT_DIR is absolute (build
+# #6), and fsgen panics with "unexpected relative path outside directory in
+# removeSrcDirPrefix filepath.Rel(/android, /out/target/product/RMX2020)" when
+# BOARD_PREBUILT_DTBOIMAGE points at an out-of-tree path (build #7). So the
+# 116G cache volume stays mounted at /out, but the build sees it as the
+# relative out/ through a symlink inside the tree.
+rm -rf /android/out 2>/dev/null || true
+ln -sfn /out /android/out
+export OUT_DIR=out
 exec 3>&1
 exec >> /artifacts/run.log 2>&1
 export DEBIAN_FRONTEND=noninteractive
@@ -35,6 +44,8 @@ on_exit() {
     tail -n 60 /artifacts/build.log 2>/dev/null || true
     echo "=== last 200 lines of the run log:"
     tail -n 200 /artifacts/run.log 2>/dev/null || true
+    echo "=== first panic or fatal block:"
+    grep -m1 -B2 -A40 -E '^(panic:|fatal error:|signal SIG)' /artifacts/build.log 2>/dev/null || true
     echo "=== error lines (last 60):"
     grep -i -E "error:|fatal error|FAILED:|No such file|MISSING|No space left|ninja: build stopped" /artifacts/build.log /artifacts/run.log 2>/dev/null | tail -n 60 || true
   } >> /artifacts/diagnostics.txt
