@@ -202,6 +202,11 @@ export USE_CCACHE=0
 export WITH_DEXPREOPT=false
 export _JAVA_OPTIONS="-Xmx6g"
 export LC_ALL=C
+# Android 17 made siso the default ninja executor, and siso cannot load its
+# starlark config when OUT_DIR is an absolute path: build #6 died 2s in with
+# "failed to load @config//main.star: open main.star: no such file or directory"
+# because OUT_DIR=/out. ninja handles an absolute OUT_DIR fine, so force it.
+export SOONG_NINJA=ninja
 source build/envsetup.sh
 # Swap: soong_build was OOM-killed at 32G on the earlier attempts. The container
 # has to run with --privileged for any of this to work (probed and confirmed:
@@ -259,7 +264,13 @@ BUILD_WATCH=$!
 build_rc=0
 m pixelos -j8 > /artifacts/build.log 2>&1 || build_rc=$?
 kill "$BUILD_WATCH" 2>/dev/null || true
-if [ "$build_rc" -ne 0 ]; then echo "=== m pixelos exited $build_rc"; df -h /android; exit "$build_rc"; fi
+if [ "$build_rc" -ne 0 ]; then
+  echo "=== m pixelos exited $build_rc"
+  echo "=== last 60 lines of build.log:"
+  tail -n 60 /artifacts/build.log 2>/dev/null || true
+  df -h /android /out
+  exit "$build_rc"
+fi
 
 stage "collect the ROM"
 PROD=$OUT_DIR/target/product/RMX2020
