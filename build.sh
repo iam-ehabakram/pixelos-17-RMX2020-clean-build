@@ -133,34 +133,6 @@ for f in build/envsetup.sh \
   if [ -e "$f" ]; then echo "HAVE $f"; else echo "MISSING $f"; exit 1; fi
 done
 
-stage "cleanup: delete the git object stores the build never reads"
-# Ehab's call: sync fully first, then delete what is not needed. The build reads
-# the working trees, not the git history, so .repo/project-objects (the git
-# object store behind every project) goes. Nothing else does: no project
-# directory is touched (deleting source is what broke soong on earlier runs),
-# and every .git pointer, .repo/projects, .repo/manifests, .repo/manifest.xml
-# and the repo tool itself stay, so repo manifest -r would still work.
-cd /android
-BEFORE=$(df -BG --output=avail /android | tail -n 1 | tr -dc '0-9')
-{
-  echo "=== cleanup: free on /android before: ${BEFORE}G"
-  du -sh /android/.repo 2>/dev/null || true
-  du -sh /android/.repo/project-objects 2>/dev/null || true
-  du -sh /android/.repo/projects 2>/dev/null || true
-  du -sh /android/.repo/manifests 2>/dev/null || true
-} | tee -a /artifacts/diagnostics.txt
-PO_SIZE=$(du -sBG /android/.repo/project-objects 2>/dev/null | cut -f1 || echo "none")
-rm -rf /android/.repo/project-objects
-AFTER=$(df -BG --output=avail /android | tail -n 1 | tr -dc '0-9')
-FREED=$(( ${AFTER:-0} - ${BEFORE:-0} ))
-{
-  echo "=== cleanup deleted: /android/.repo/project-objects (measured ${PO_SIZE} before deletion)"
-  echo "=== cleanup kept: every project directory, every .git pointer, .repo/projects, .repo/manifests, .repo/manifest.xml, .repo/repo"
-  echo "=== cleanup result: free on /android after: ${AFTER}G (freed ${FREED}G)"
-} | tee -a /artifacts/diagnostics.txt
-du -sh /android 2>/dev/null || true
-df -h /android
-
 stage "signing keys"
 # The keys have to live inside the source tree: soong globs the certificate
 # directory, and a path outside the tree makes its glob panic
@@ -183,12 +155,6 @@ FREE_G=$(df -BG --output=avail /android | tail -n 1 | tr -dc '0-9')
 echo "=== tree: ${TREE_G}G   free: ${FREE_G}G   (job volume total: $(df -BG --output=size /android | tail -n 1 | tr -d ' '))"
 echo "=== tree ${TREE_G}G free ${FREE_G}G" >&3
 du -sh /android/* 2>/dev/null | sort -h | tail -n 12
-if [ "${FREE_G:-0}" -lt 12 ]; then
-  echo "=== after the cleanup only ${FREE_G}G is free on /android: the git stores were not enough on their own."
-  echo "=== freeing more would mean deleting project directories, which is the parent's call, so stopping here."
-  echo "=== cleanup insufficient: ${FREE_G}G free on /android" >&3
-  exit 93
-fi
 if [ "${FREE_G:-0}" -lt 4 ]; then
   echo "=== NOT ENOUGH ROOM: only ${FREE_G}G free on /android for the tree itself. Stopping before the compile."
   echo "=== not enough room: ${FREE_G}G free on /android" >&3
@@ -293,29 +259,6 @@ RELEASE_TAG=$(ls build/release/aconfig/ 2>/dev/null | grep -E '^(bp|cp|ap)[0-9][
 echo "=== lunch custom_RMX2020-${RELEASE_TAG}-userdebug"
 lunch "custom_RMX2020-${RELEASE_TAG}-userdebug"
 
-stage "GOGC preflight"
-# Build only the soong binary, so the generated ninja rule exists and can be
-# read before the analysis is attempted. If the rule does not carry GOGC, stop
-# here instead of spending the analysis on an unpatched binary.
-m soong_build > /artifacts/preflight.log 2>&1 || echo "=== preflight m soong_build exited $?"
-NINJA_FILE=$(grep -rl 'env -i' out/soong/*.ninja out/*.ninja 2>/dev/null | head -n 1)
-echo "=== bootstrap rule file: ${NINJA_FILE:-none}"
-if [ -n "$NINJA_FILE" ]; then
-  echo "=== the rule the analysis will run:"
-  grep -m1 'env -i' "$NINJA_FILE" | cut -c1-500 || true
-  if grep -q 'GOGC=20' "$NINJA_FILE"; then
-    echo "=== GOGC preflight OK: soong_build will run with GOGC=20 GOMEMLIMIT=26GiB"
-  else
-    echo "=== GOGC preflight FAILED: the generated rule does not carry GOGC. Stopping before the analysis."
-    tail -n 15 /artifacts/preflight.log 2>/dev/null || true
-    exit 94
-  fi
-else
-  echo "=== GOGC preflight could not find the rule file; continuing, the failure line will show the truth"
-  tail -n 15 /artifacts/preflight.log 2>/dev/null || true
-fi
-echo "=== parallelism note: soong_build is a single process and the rule exposes no parallelism flag we control; SOONG_INCREMENTAL_ANALYSIS is a product variable and is left unchanged"
-tail -n 5 /artifacts/preflight.log 2>/dev/null || true
 ( while :; do
     sleep 120
     avail=$(df -BG --output=avail /out | tail -n 1 | tr -dc '0-9' || true)
