@@ -93,7 +93,7 @@ echo "=== disk after sync"; df -h /android
 stage "measure the synced tree (nothing is deleted)"
 cd /android
 du -sh /android /android/.repo 2>/dev/null || true
-echo "=== nothing pruned: .repo and every .git are left in place, repo manifest -r needs them"
+echo "=== nothing pruned at this stage: the working trees, every .git pointer and .repo are all still in place"
 echo "=== .repo/repo/repo present:"; ls -l .repo/repo/repo 2>/dev/null || echo "MISSING .repo/repo/repo"
 
 stage "clone the device, kernel and vendor trees"
@@ -122,6 +122,34 @@ for f in build/envsetup.sh \
   if [ -e "$f" ]; then echo "HAVE $f"; else echo "MISSING $f"; exit 1; fi
 done
 
+stage "cleanup: delete the git object stores the build never reads"
+# Ehab's call: sync fully first, then delete what is not needed. The build reads
+# the working trees, not the git history, so .repo/project-objects (the git
+# object store behind every project) goes. Nothing else does: no project
+# directory is touched (deleting source is what broke soong on earlier runs),
+# and every .git pointer, .repo/projects, .repo/manifests, .repo/manifest.xml
+# and the repo tool itself stay, so repo manifest -r would still work.
+cd /android
+BEFORE=$(df -BG --output=avail /android | tail -n 1 | tr -dc '0-9')
+{
+  echo "=== cleanup: free on /android before: ${BEFORE}G"
+  du -sh /android/.repo 2>/dev/null || true
+  du -sh /android/.repo/project-objects 2>/dev/null || true
+  du -sh /android/.repo/projects 2>/dev/null || true
+  du -sh /android/.repo/manifests 2>/dev/null || true
+} | tee -a /artifacts/diagnostics.txt
+PO_SIZE=$(du -sBG /android/.repo/project-objects 2>/dev/null | cut -f1 || echo "none")
+rm -rf /android/.repo/project-objects
+AFTER=$(df -BG --output=avail /android | tail -n 1 | tr -dc '0-9')
+FREED=$(( ${AFTER:-0} - ${BEFORE:-0} ))
+{
+  echo "=== cleanup deleted: /android/.repo/project-objects (measured ${PO_SIZE} before deletion)"
+  echo "=== cleanup kept: every project directory, every .git pointer, .repo/projects, .repo/manifests, .repo/manifest.xml, .repo/repo"
+  echo "=== cleanup result: free on /android after: ${AFTER}G (freed ${FREED}G)"
+} | tee -a /artifacts/diagnostics.txt
+du -sh /android 2>/dev/null || true
+df -h /android
+
 stage "signing keys"
 # The keys have to live inside the source tree: soong globs the certificate
 # directory, and a path outside the tree makes its glob panic
@@ -144,6 +172,12 @@ FREE_G=$(df -BG --output=avail /android | tail -n 1 | tr -dc '0-9')
 echo "=== tree: ${TREE_G}G   free: ${FREE_G}G   (job volume total: $(df -BG --output=size /android | tail -n 1 | tr -d ' '))"
 echo "=== tree ${TREE_G}G free ${FREE_G}G" >&3
 du -sh /android/* 2>/dev/null | sort -h | tail -n 12
+if [ "${FREE_G:-0}" -lt 12 ]; then
+  echo "=== after the cleanup only ${FREE_G}G is free on /android: the git stores were not enough on their own."
+  echo "=== freeing more would mean deleting project directories, which is the parent's call, so stopping here."
+  echo "=== cleanup insufficient: ${FREE_G}G free on /android" >&3
+  exit 93
+fi
 if [ "${FREE_G:-0}" -lt 4 ]; then
   echo "=== NOT ENOUGH ROOM: only ${FREE_G}G free on /android for the tree itself. Stopping before the compile."
   echo "=== not enough room: ${FREE_G}G free on /android" >&3
