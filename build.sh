@@ -218,6 +218,24 @@ export LC_ALL=C
 # "failed to load @config//main.star: open main.star: no such file or directory"
 # because OUT_DIR=/out. ninja handles an absolute OUT_DIR fine, so force it.
 export SOONG_NINJA=ninja
+# soong_build is a Go program and it is what the OOM killer takes. Ask its
+# collector to work hard instead of letting the heap balloon: GOGC=20 and a
+# soft memory limit of 26GiB. The bootstrap ninja rule runs the binary under
+# `env -i`, so the variables are also injected into the rule generator itself,
+# and the log records which of the two happened.
+export GOGC=20
+export GOMEMLIMIT=26GiB
+SOONG_UI_GO=build/soong/ui/build/soong.go
+if [ -f "$SOONG_UI_GO" ] && grep -q 'env -i ' "$SOONG_UI_GO"; then
+  perl -0pi -e 's/env -i /env -i GOGC=20 GOMEMLIMIT=26GiB /g' "$SOONG_UI_GO"
+  if grep -q 'GOGC=20 GOMEMLIMIT=26GiB' "$SOONG_UI_GO"; then
+    echo "=== patched $SOONG_UI_GO so soong_build runs with GOGC=20 GOMEMLIMIT=26GiB"
+  else
+    echo "=== PATCH FAILED: could not inject GOGC into $SOONG_UI_GO"
+  fi
+else
+  echo "=== $SOONG_UI_GO has no 'env -i ' rule to patch; GOGC reaches soong_build only through the environment"
+fi
 source build/envsetup.sh
 # Swap: soong_build was OOM-killed at 32G on the earlier attempts. The container
 # has to run with --privileged for any of this to work (probed and confirmed:
@@ -227,15 +245,34 @@ source build/envsetup.sh
   echo "=== memory before zram:"; free -m || true
   echo "=== swappiness before: $(cat /proc/sys/vm/swappiness 2>/dev/null)"
 } >> /artifacts/diagnostics.txt
-ZRAM_SIZE=16G
+# 32G of compressed swap, with the best algorithm the kernel offers: zstd if
+# present, else lz4hc, else lz4, else lzo-rle. soong_build was OOM-killed with
+# 16G in place, so this run doubles it and pushes swappiness to the maximum.
+ZRAM_SIZE=32G
 DEV=$(zramctl --find --size "$ZRAM_SIZE" 2>&1 || true)
 echo "=== zramctl --find --size $ZRAM_SIZE -> $DEV" >> /artifacts/diagnostics.txt
 case "$DEV" in
   /dev/zram*)
+    ZDEV=$(basename "$DEV")
+    COMP_PATH="/sys/block/$ZDEV/comp_algorithm"
+    COMP_AVAIL=$(cat "$COMP_PATH" 2>/dev/null || true)
+    COMP_CHOSEN=""
+    for a in zstd lz4hc lz4 lzo-rle lzo; do
+      case "$COMP_AVAIL" in
+        *"$a"*) echo "$a" > "$COMP_PATH" 2>/dev/null && COMP_CHOSEN="$a" && break ;;
+      esac
+    done
+    {
+      echo "=== zram comp_algorithm available: ${COMP_AVAIL:-<unreadable>}"
+      echo "=== zram comp_algorithm requested: ${COMP_CHOSEN:-<none>}"
+      echo "=== zram comp_algorithm now: $(cat "$COMP_PATH" 2>/dev/null)"
+      echo "=== zram disksize: $(cat /sys/block/$ZDEV/disksize 2>/dev/null)"
+    } >> /artifacts/diagnostics.txt
     mkswap "$DEV" >> /artifacts/diagnostics.txt 2>&1 && swapon "$DEV" >> /artifacts/diagnostics.txt 2>&1 \
       && echo "=== zram swap on $DEV" >> /artifacts/diagnostics.txt \
       || echo "=== swapon on $DEV failed" >> /artifacts/diagnostics.txt
-    echo 100 > /proc/sys/vm/swappiness 2>/dev/null || echo "=== could not set swappiness" >> /artifacts/diagnostics.txt
+    echo 200 > /proc/sys/vm/swappiness 2>/dev/null || echo "=== could not set swappiness" >> /artifacts/diagnostics.txt
+    echo "=== swappiness requested 200, now: $(cat /proc/sys/vm/swappiness 2>/dev/null)" >> /artifacts/diagnostics.txt
     ;;
   *) echo "=== no zram device, continuing without swap" >> /artifacts/diagnostics.txt ;;
 esac
@@ -259,8 +296,10 @@ lunch "custom_RMX2020-${RELEASE_TAG}-userdebug"
     last=$(grep -aF -- ']' /artifacts/build.log 2>/dev/null | grep -aE '^\[[ 0-9]+%' | tail -n 1 | cut -c1-120 || true)
     load=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || true)
     mem=$(free -m 2>/dev/null | awk '/^Mem:/{print $7"MB avail"}' || true)
+    swapused=$(free -m 2>/dev/null | awk '/^Swap:/{print $3}' || true)
     swap=$(free -m 2>/dev/null | awk '/^Swap:/{print $4"MB swap free"}' || true)
-    msg="=== build watchdog $(date -u +%H:%M:%S) out_free=${avail}G android_free=${aavail}G load=${load} ${mem} ${swap} last: ${last:-no output yet}"; echo "$msg"; echo "$msg" >&3
+    if [ "${swapused:-0}" -gt "${swapmax:-0}" ]; then swapmax=$swapused; fi
+    msg="=== build watchdog $(date -u +%H:%M:%S) out_free=${avail}G android_free=${aavail}G load=${load} ${mem} swap_used=${swapused}MB swap_high=${swapmax}MB ${swap} last: ${last:-no output yet}"; echo "$msg"; echo "$msg" >&3
     if [ "${avail:-999}" -lt 6 ] && [ -d "$OUT_DIR/target/product/RMX2020/obj/KERNEL_OBJ" ] && [ -f "$OUT_DIR/target/product/RMX2020/kernel" ]; then
       echo "=== reclaiming the kernel object dir, the kernel image is already built"
       rm -rf "$OUT_DIR/target/product/RMX2020/obj/KERNEL_OBJ"
