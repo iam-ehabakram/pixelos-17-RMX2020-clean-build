@@ -225,16 +225,19 @@ export SOONG_NINJA=ninja
 # and the log records which of the two happened.
 export GOGC=20
 export GOMEMLIMIT=26GiB
-SOONG_UI_GO=build/soong/ui/build/soong.go
-if [ -f "$SOONG_UI_GO" ] && grep -q 'env -i ' "$SOONG_UI_GO"; then
-  perl -0pi -e 's/env -i /env -i GOGC=20 GOMEMLIMIT=26GiB /g' "$SOONG_UI_GO"
-  if grep -q 'GOGC=20 GOMEMLIMIT=26GiB' "$SOONG_UI_GO"; then
-    echo "=== patched $SOONG_UI_GO so soong_build runs with GOGC=20 GOMEMLIMIT=26GiB"
-  else
-    echo "=== PATCH FAILED: could not inject GOGC into $SOONG_UI_GO"
-  fi
+# Patch every generator of that rule, not one guessed file: whatever emits
+# `env -i ... "$BUILDER"` gets the GC settings injected.
+GOGC_FILES=$(grep -rl --binary-files=without-match 'env -i' build/ 2>/dev/null || true)
+echo "=== files under build/ that emit an env -i rule: $(echo $GOGC_FILES)"
+if [ -n "$GOGC_FILES" ]; then
+  for f in $GOGC_FILES; do
+    perl -0pi -e 's/env -i /env -i GOGC=20 GOMEMLIMIT=26GiB /g' "$f" || true
+  done
+fi
+if [ -n "$GOGC_FILES" ]; then
+  echo "=== files now carrying GOGC=20: $(grep -rln 'GOGC=20' $GOGC_FILES 2>/dev/null | tr '\n' ' ')"
 else
-  echo "=== $SOONG_UI_GO has no 'env -i ' rule to patch; GOGC reaches soong_build only through the environment"
+  echo "=== no env -i generator found under build/; soong_build will run with default GC settings"
 fi
 source build/envsetup.sh
 # Swap: soong_build was OOM-killed at 32G on the earlier attempts. The container
@@ -289,6 +292,30 @@ RELEASE_TAG=$(ls build/release/aconfig/ 2>/dev/null | grep -E '^(bp|cp|ap)[0-9][
 [ -z "$RELEASE_TAG" ] && RELEASE_TAG="cp2a"
 echo "=== lunch custom_RMX2020-${RELEASE_TAG}-userdebug"
 lunch "custom_RMX2020-${RELEASE_TAG}-userdebug"
+
+stage "GOGC preflight"
+# Build only the soong binary, so the generated ninja rule exists and can be
+# read before the analysis is attempted. If the rule does not carry GOGC, stop
+# here instead of spending the analysis on an unpatched binary.
+m soong_build > /artifacts/preflight.log 2>&1 || echo "=== preflight m soong_build exited $?"
+NINJA_FILE=$(grep -rl 'env -i' out/soong/*.ninja out/*.ninja 2>/dev/null | head -n 1)
+echo "=== bootstrap rule file: ${NINJA_FILE:-none}"
+if [ -n "$NINJA_FILE" ]; then
+  echo "=== the rule the analysis will run:"
+  grep -m1 'env -i' "$NINJA_FILE" | cut -c1-500 || true
+  if grep -q 'GOGC=20' "$NINJA_FILE"; then
+    echo "=== GOGC preflight OK: soong_build will run with GOGC=20 GOMEMLIMIT=26GiB"
+  else
+    echo "=== GOGC preflight FAILED: the generated rule does not carry GOGC. Stopping before the analysis."
+    tail -n 15 /artifacts/preflight.log 2>/dev/null || true
+    exit 94
+  fi
+else
+  echo "=== GOGC preflight could not find the rule file; continuing, the failure line will show the truth"
+  tail -n 15 /artifacts/preflight.log 2>/dev/null || true
+fi
+echo "=== parallelism note: soong_build is a single process and the rule exposes no parallelism flag we control; SOONG_INCREMENTAL_ANALYSIS is a product variable and is left unchanged"
+tail -n 5 /artifacts/preflight.log 2>/dev/null || true
 ( while :; do
     sleep 120
     avail=$(df -BG --output=avail /out | tail -n 1 | tr -dc '0-9' || true)
