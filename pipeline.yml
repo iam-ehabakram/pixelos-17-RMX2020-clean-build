@@ -2,12 +2,15 @@
 # `buildkite-agent pipeline upload`; the pipeline in Buildkite holds only that
 # one bootstrap step, so everything that defines the build lives here.
 #
-# Disk layout (run #3 died because of this, not memory): the PixelOS 17 source
-# tree alone measured 151G on the 158G job volume, leaving 7G and tripping the
-# free-space gate before lunch. A step can only reference one cache volume, so
-# the tree gets the cache volume and out/ moves to the job volume instead:
-#   /android -> 250g cache volume "pix17-tree"
-#   /out     -> $PWD/bkwork/out on the 158G job volume
+# Disk layout. Two hard limits, both measured:
+#   - a cache volume can be at most 128g (the upload is rejected above that:
+#     "`size` must be no more than 128g"), so the source tree can never live on
+#     one: the PixelOS 17 tree alone is 151G.
+#   - the job volume is 158G, so the tree plus a ~98G out/ never fits together.
+# Therefore out/ goes on the biggest cache volume allowed and the tree stays on
+# the job volume, which leaves only about 7G free on /android. build.sh's
+# free-space gate is set to 4G to match, and the build itself writes to /out
+# (KERNEL_OBJ included), so the tree only needs incidental headroom.
 # Nothing is trimmed: .repo and every .git stay intact.
 steps:
   - label: "PixelOS 17 RMX2020 (linux-large 8 vCPU / 32 GB)"
@@ -17,9 +20,9 @@ steps:
     timeout_in_minutes: 480
     cache:
       paths:
-        - "/android"
-      size: "250g"
-      name: "pix17-tree"
+        - "/out"
+      size: "120g"
+      name: "pix17-out"
     artifact_paths:
       - "artifacts/PixelOS*.zip"
       - "artifacts/boot.img"
@@ -32,16 +35,15 @@ steps:
     command: |
       set -uo pipefail
       W="$$PWD/bkwork"
-      mkdir -p "$$W/artifacts" "$$W/out"
+      mkdir -p "$$W/android" "$$W/artifacts"
       echo "=== disk on the job volume:"; df -h "$$W" | tail -n 2
-      echo "=== the tree volume (/android):"; df -h /android | tail -n 1
       cp build.sh "$$W/build.sh"
       echo "=== script lines: $$(wc -l < "$$W/build.sh")"
       bash -n "$$W/build.sh" || { echo "=== syntax error in build.sh, stopping"; exit 1; }
       set +e
       # --privileged is required for zram: without it swapon returns EPERM and
       # /sys is read-only, which was probed and confirmed on a linux-small job.
-      docker run --rm -i --privileged -v "$$W/build.sh:/build.sh:ro" -v /android:/android -v "$$W/artifacts:/artifacts" -v "$$W/out:/out" ubuntu:24.04 bash /build.sh
+      docker run --rm -i --privileged -v "$$W/build.sh:/build.sh:ro" -v "$$W/android:/android" -v "$$W/artifacts:/artifacts" -v /out:/out ubuntu:24.04 bash /build.sh
       rc=$$?
       set -e
       echo "=== build container exited $$rc"

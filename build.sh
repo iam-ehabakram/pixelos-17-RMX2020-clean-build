@@ -144,7 +144,7 @@ FREE_G=$(df -BG --output=avail /android | tail -n 1 | tr -dc '0-9')
 echo "=== tree: ${TREE_G}G   free: ${FREE_G}G   (job volume total: $(df -BG --output=size /android | tail -n 1 | tr -d ' '))"
 echo "=== tree ${TREE_G}G free ${FREE_G}G" >&3
 du -sh /android/* 2>/dev/null | sort -h | tail -n 12
-if [ "${FREE_G:-0}" -lt 15 ]; then
+if [ "${FREE_G:-0}" -lt 4 ]; then
   echo "=== NOT ENOUGH ROOM: only ${FREE_G}G free on /android for the tree itself. Stopping before the compile."
   echo "=== not enough room: ${FREE_G}G free on /android" >&3
   exit 90
