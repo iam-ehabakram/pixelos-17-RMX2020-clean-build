@@ -1,19 +1,25 @@
 # Steps for the PixelOS 17 build. The agent uploads this file with
 # `buildkite-agent pipeline upload`; the pipeline in Buildkite holds only that
 # one bootstrap step, so everything that defines the build lives here.
+#
+# Disk layout (run #3 died because of this, not memory): the PixelOS 17 source
+# tree alone measured 151G on the 158G job volume, leaving 7G and tripping the
+# free-space gate before lunch. A step can only reference one cache volume, so
+# the tree gets the cache volume and out/ moves to the job volume instead:
+#   /android -> 250g cache volume "pix17-tree"
+#   /out     -> $PWD/bkwork/out on the 158G job volume
+# Nothing is trimmed: .repo and every .git stay intact.
 steps:
   - label: "PixelOS 17 RMX2020 (linux-large 8 vCPU / 32 GB)"
     key: "build"
     agents:
       queue: "linux-large"
     timeout_in_minutes: 480
-    # out/ gets its own 120G volume: a 129G source tree leaves no room for it on
-    # the 158G job volume. OUT_DIR=/out in build.sh points the build at it.
     cache:
       paths:
-        - "/out"
-      size: "120g"
-      name: "pix17-out"
+        - "/android"
+      size: "250g"
+      name: "pix17-tree"
     artifact_paths:
       - "artifacts/PixelOS*.zip"
       - "artifacts/boot.img"
@@ -26,17 +32,16 @@ steps:
     command: |
       set -uo pipefail
       W="$$PWD/bkwork"
-      mkdir -p "$$W/android" "$$W/artifacts"
+      mkdir -p "$$W/artifacts" "$$W/out"
       echo "=== disk on the job volume:"; df -h "$$W" | tail -n 2
+      echo "=== the tree volume (/android):"; df -h /android | tail -n 1
       cp build.sh "$$W/build.sh"
       echo "=== script lines: $$(wc -l < "$$W/build.sh")"
       bash -n "$$W/build.sh" || { echo "=== syntax error in build.sh, stopping"; exit 1; }
       set +e
-      mkdir -p /out
-      echo "=== out/ volume:"; df -h /out | tail -n 1
       # --privileged is required for zram: without it swapon returns EPERM and
       # /sys is read-only, which was probed and confirmed on a linux-small job.
-      docker run --rm -i --privileged -v "$$W/build.sh:/build.sh:ro" -v "$$W/android:/android" -v "$$W/artifacts:/artifacts" -v /out:/out ubuntu:24.04 bash /build.sh
+      docker run --rm -i --privileged -v "$$W/build.sh:/build.sh:ro" -v /android:/android -v "$$W/artifacts:/artifacts" -v "$$W/out:/out" ubuntu:24.04 bash /build.sh
       rc=$$?
       set -e
       echo "=== build container exited $$rc"
@@ -50,4 +55,3 @@ steps:
       cp -f "$$W/artifacts"/* artifacts/ 2>/dev/null || true
       echo "=== files that will be uploaded as artifacts:"; ls -lh artifacts || true
       exit "$$rc"
-      
