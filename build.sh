@@ -184,6 +184,9 @@ export LC_ALL=C
 # "failed to load @config//main.star: open main.star: no such file or directory"
 # because OUT_DIR=/out. ninja handles an absolute OUT_DIR fine, so force it.
 export SOONG_NINJA=ninja
+# The 97% disk wall was header-abi-dumper writing .sdump/.abi output. Skip the
+# ABI checks entirely: the dumps are not needed for a flashable zip.
+export SKIP_ABI_CHECKS=true
 # soong_build is a Go program and it is what the OOM killer takes. Ask its
 # collector to work hard instead of letting the heap balloon: GOGC=20 and a
 # soft memory limit of 26GiB. The bootstrap ninja rule runs the binary under
@@ -269,11 +272,18 @@ lunch "custom_RMX2020-${RELEASE_TAG}-userdebug"
     swapused=$(free -m 2>/dev/null | awk '/^Swap:/{print $3}' || true)
     swap=$(free -m 2>/dev/null | awk '/^Swap:/{print $4"MB swap free"}' || true)
     if [ "${swapused:-0}" -gt "${swapmax:-0}" ]; then swapmax=$swapused; fi
-    msg="=== build watchdog $(date -u +%H:%M:%S) out_free=${avail}G android_free=${aavail}G load=${load} ${mem} swap_used=${swapused}MB swap_high=${swapmax}MB ${swap} last: ${last:-no output yet}"; echo "$msg"; echo "$msg" >&3
-    if [ "${avail:-999}" -lt 6 ] && [ -d "$OUT_DIR/target/product/RMX2020/obj/KERNEL_OBJ" ] && [ -f "$OUT_DIR/target/product/RMX2020/kernel" ]; then
-      echo "=== reclaiming the kernel object dir, the kernel image is already built"
+    if [ "${avail:-999999}" -lt "${out_low:-999999}" ]; then out_low=$avail; fi
+    msg="=== build watchdog $(date -u +%H:%M:%S) out_free=${avail}G out_low=${out_low:-?}G android_free=${aavail}G load=${load} ${mem} swap_used=${swapused}MB swap_high=${swapmax}MB ${swap} last: ${last:-no output yet}"; echo "$msg"; echo "$msg" >&3
+    # Reclaim the kernel object dir as soon as the kernel image exists, not when
+    # the volume is already full: it is tens of gigabytes the rest of the build
+    # never reads.
+    if [ "${KERNEL_RECLAIMED:-0}" -eq 0 ] && [ "${avail:-999}" -lt 40 ] \
+       && [ -d "$OUT_DIR/target/product/RMX2020/obj/KERNEL_OBJ" ] && [ -f "$OUT_DIR/target/product/RMX2020/kernel" ]; then
+      echo "=== reclaiming the kernel object dir early, the kernel image is already built"
+      echo "=== out/ free before the reclaim: ${avail}G, KERNEL_OBJ is $(du -sBG "$OUT_DIR/target/product/RMX2020/obj/KERNEL_OBJ" 2>/dev/null | cut -f1)"
       rm -rf "$OUT_DIR/target/product/RMX2020/obj/KERNEL_OBJ"
-      echo "=== free after that: $(df -BG --output=avail /out | tail -n 1)"
+      echo "=== out/ free after the reclaim: $(df -BG --output=avail /out | tail -n 1)"
+      KERNEL_RECLAIMED=1
     fi
     if [ "${avail:-999}" -lt 3 ]; then
       echo "=== under 3G free on the out/ volume, stopping the build so the log survives"
