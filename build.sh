@@ -149,6 +149,19 @@ if ! grep -q PRODUCT_DEFAULT_DEV_CERTIFICATE device/realme/RMX2020/custom_RMX202
 fi
 echo "=== throwaway signing keys generated in $CERTDIR"
 
+# Shrink out/ further: Java debug info is not needed by a flashable zip, and it
+# is written while the modules compile - which is exactly where the disk ran out
+# in build #4 (metalava, 99%). These are product variables, so they have to be
+# in a product makefile; appending to the device one is the same route the
+# certificate line above uses. Both are idempotent.
+for pv in "PRODUCT_MINIMIZE_JAVA_DEBUG_INFO := true" "PRODUCT_SYSTEM_SERVER_DEBUG_INFO := false"; do
+  pkey=${pv%% *}
+  if ! grep -q "^$pkey" device/realme/RMX2020/custom_RMX2020.mk; then
+    echo "$pv" >> device/realme/RMX2020/custom_RMX2020.mk
+  fi
+done
+echo "=== disk-saving product vars:"; grep -E 'MINIMIZE_JAVA|SYSTEM_SERVER_DEBUG_INFO' device/realme/RMX2020/custom_RMX2020.mk || true
+
 stage "measure the tree and decide whether there is room to build"
 TREE_G=$(du -sBG /android 2>/dev/null | cut -f1 | tr -dc '0-9')
 FREE_G=$(df -BG --output=avail /android | tail -n 1 | tr -dc '0-9')
@@ -187,6 +200,10 @@ export SOONG_NINJA=ninja
 # The 97% disk wall was header-abi-dumper writing .sdump/.abi output. Skip the
 # ABI checks entirely: the dumps are not needed for a flashable zip.
 export SKIP_ABI_CHECKS=true
+# Breakpad symbols are crash-triage data for native binaries: they are not in
+# any image and not in the zip's install set, and the tree they write is
+# gigabytes in out/target/product/RMX2020/symbols. Off for a flashable zip.
+export BREAKPAD_GENERATE_SYMBOLS=false
 # soong_build is a Go program and it is what the OOM killer takes. Ask its
 # collector to work hard instead of letting the heap balloon: GOGC=20 and a
 # soft memory limit of 26GiB. The bootstrap ninja rule runs the binary under
@@ -284,6 +301,19 @@ lunch "custom_RMX2020-${RELEASE_TAG}-userdebug"
       rm -rf "$OUT_DIR/target/product/RMX2020/obj/KERNEL_OBJ"
       echo "=== out/ free after the reclaim: $(df -BG --output=avail /out | tail -n 1)"
       KERNEL_RECLAIMED=1
+    fi
+    # Last resort before the wall. The sbox sandbox dirs are per-action and are
+    # left behind when an action dies; they are never needed again once the
+    # action that made them has finished. Only touched when the volume is
+    # nearly gone (the build is dying anyway) and only when the directory is
+    # old enough not to belong to a running action.
+    if [ "${avail:-999}" -lt 6 ]; then
+      sbox_before=$(df -BG --output=avail /out | tail -n 1 | tr -dc '0-9' || true)
+      find "$OUT_DIR/soong/.temp" -maxdepth 1 -name 'sbox*' -type d -mmin +20 -exec rm -rf {} + 2>/dev/null || true
+      sbox_after=$(df -BG --output=avail /out | tail -n 1 | tr -dc '0-9' || true)
+      if [ "${sbox_after:-0}" != "${sbox_before:-0}" ]; then
+        echo "=== cleared stale sbox temp dirs: out/ free ${sbox_before}G -> ${sbox_after}G"
+      fi
     fi
     if [ "${avail:-999}" -lt 3 ]; then
       echo "=== under 3G free on the out/ volume, stopping the build so the log survives"
