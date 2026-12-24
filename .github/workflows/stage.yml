@@ -1,0 +1,356 @@
+name: ROM build stage
+
+on:
+  workflow_call:
+    inputs:
+      stage: { type: number, required: true }
+      manifest_branch: { type: string, required: false, default: "" }
+      lunch_target: { type: string, required: false, default: "" }
+      build_target: { type: string, required: false, default: "" }
+      keys_release_tag: { type: string, required: false, default: "" }
+      keep_git: { type: boolean, required: false, default: false }
+      build_minutes: { type: number, required: false, default: 300 }
+      resume_run_id: { type: string, required: false, default: "" }
+      resume_from_stage: { type: string, required: false, default: "1" }
+      resume_manifest_run_id: { type: string, required: false, default: "" }
+    outputs:
+      done:
+        description: "true when the ROM ZIP was built"
+        value: ${{ jobs.build.outputs.done }}
+
+jobs:
+  build:
+    name: stage ${{ inputs.stage }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs:
+      done: ${{ steps.result.outputs.done }}
+    env:
+      ROM_ROOT: /home/runner/rom
+      ROM_VERSION: "17.0"
+      DEVICE: RMX2020
+      MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
+      LUNCH_TARGET: ${{ inputs.lunch_target }}
+      BUILD_TARGET: ${{ inputs.build_target }}
+      KEEP_GIT: ${{ inputs.keep_git && '1' || '0' }}
+      STAGE: ${{ inputs.stage }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Record job start
+        id: meta
+        run: |
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+          if [[ "${{ inputs.stage }}" == 1 && -n "${{ inputs.resume_run_id }}" ]]; then
+            # Resume a failed run: stage 1 of this run continues from that run's out-stage-N.
+            echo "prev=${{ inputs.resume_from_stage }}" >> "$GITHUB_OUTPUT"
+            echo "resume=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "prev=$(( ${{ inputs.stage }} - 1 ))" >> "$GITHUB_OUTPUT"
+            echo "resume=$([[ ${{ inputs.stage }} -gt 1 ]] && echo 1 || echo 0)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          path: pixelos-ci
+
+      - name: Make helper scripts executable
+        run: chmod +x pixelos-ci/scripts/*.sh pixelos-ci/scripts/*.py
+
+      - name: Free runner space
+        run: pixelos-ci/scripts/free-space.sh
+
+      - name: Create compressed ROM workspace
+        run: pixelos-ci/scripts/disk-setup.sh /home/runner/rom
+
+      - name: Install Android build dependencies
+        run: |
+          pixelos-ci/scripts/setup-runner.sh
+          echo "REPO_DIR=$GITHUB_WORKSPACE/pixelos-ci" >> "$GITHUB_ENV"
+
+      - name: Download pinned manifest
+        if: steps.meta.outputs.resume == '1'
+        uses: actions/download-artifact@v8
+        with:
+          name: pinned-manifest
+          path: /home/runner/rom/manifest
+          run-id: ${{ (inputs.stage == 1 && (inputs.resume_manifest_run_id || inputs.resume_run_id)) || github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Repo sync
+        id: sync
+        run: |
+          if [[ "${{ steps.meta.outputs.resume }}" == 1 ]]; then
+            pixelos-ci/scripts/sync.sh "$ROM_ROOT/manifest/pinned.xml"
+          else
+            pixelos-ci/scripts/sync.sh
+          fi
+
+      - name: Capture source sync disk diagnostics
+        if: always() && steps.sync.outcome == 'failure'
+        run: |
+          set +e
+          SRC="$ROM_ROOT/src"
+          REPORT="$RUNNER_TEMP/sync-disk-report-stage-${STAGE}.txt"
+          {
+            echo "== timestamp =="; date -Is
+            echo "== disk usage =="; df -hT / /mnt "$ROM_ROOT" "$SRC" 2>&1
+            echo "== inode usage =="; df -i / /mnt "$ROM_ROOT" "$SRC" 2>&1
+            echo "== swap =="; free -h; swapon --show 2>&1
+            echo "== btrfs usage =="; sudo btrfs filesystem usage -b "$ROM_ROOT" 2>&1
+            echo "== btrfs allocation =="; sudo btrfs filesystem df -b "$ROM_ROOT" 2>&1
+            echo "== btrfs device stats =="; sudo btrfs device stats "$ROM_ROOT" 2>&1
+            echo "== key directory sizes =="
+            for p in "$SRC/.repo" "$SRC/.repo/project-objects" "$SRC/.repo/projects" "$SRC/prebuilts/clang/host/linux-x86"; do
+              [[ -e "$p" ]] && du -sh "$p" 2>&1
+            done
+            echo "== largest source-root directories =="
+            du -x -h --max-depth=1 "$SRC" 2>/dev/null | sort -hr | head -n 40
+            echo "== last repo sync output =="
+            tail -n 160 "$RUNNER_TEMP/repo-sync-stage-${STAGE}.log" 2>/dev/null
+          } > "$REPORT" 2>&1
+          cat "$REPORT"
+
+      - name: Upload source sync diagnostics
+        if: always() && steps.sync.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: sync-diagnostics-stage-${{ inputs.stage }}
+          path: |
+            ${{ runner.temp }}/repo-sync-stage-${{ inputs.stage }}.log
+            ${{ runner.temp }}/sync-disk-report-stage-${{ inputs.stage }}.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload pinned manifest
+        if: inputs.stage == 1
+        uses: actions/upload-artifact@v7
+        with:
+          name: pinned-manifest
+          path: /home/runner/rom/pinned.xml
+          retention-days: 7
+
+      - name: Signing config
+        id: sign
+        run: |
+          # Stage 2+ restore the keys stage 1 generated (artifact). Stage 1 reuses
+          # the keys of an earlier release (keys_release_tag), else of the resumed
+          # run, else makes a new set. One build never mixes key sets.
+          FROM=""
+          if [[ "${{ inputs.stage }}" -gt 1 ]]; then
+            FROM="${{ github.run_id }}"
+          elif [[ -z "${{ inputs.keys_release_tag }}" ]]; then
+            FROM="${{ inputs.resume_run_id }}"
+          fi
+          echo "from=$FROM" >> "$GITHUB_OUTPUT"
+
+      - name: Download signing keys
+        if: steps.sign.outputs.from != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: signing-keys
+          path: /home/runner/rom/keys-in
+          run-id: ${{ steps.sign.outputs.from }}
+          github-token: ${{ github.token }}
+
+      - name: Download signing keys from an earlier release
+        if: inputs.stage == 1 && inputs.keys_release_tag != ''
+        run: |
+          mkdir -p "$ROM_ROOT/keys-in"
+          gh release download "${{ inputs.keys_release_tag }}" --repo "$GITHUB_REPOSITORY" \
+            -p '*-keys.tar.gz' -D "$ROM_ROOT/keys-in"
+          shopt -s nullglob
+          files=("$ROM_ROOT"/keys-in/*-keys.tar.gz)
+          (( ${#files[@]} )) || { echo "::error::no *-keys.tar.gz asset in release ${{ inputs.keys_release_tag }}"; exit 1; }
+          mv -f "${files[0]}" "$ROM_ROOT/keys-in/signing-keys.tar.gz"
+
+      - name: Install signing keys
+        run: |
+          if [[ -f "$ROM_ROOT/keys-in/signing-keys.tar.gz" ]]; then
+            bash pixelos-ci/scripts/sign-keys.sh restore "$ROM_ROOT/keys-in/signing-keys.tar.gz"
+            mkdir -p "$ROM_ROOT/keys-out"
+            cp -f "$ROM_ROOT/keys-in/signing-keys.tar.gz" "$ROM_ROOT/keys-out/"
+          else
+            bash pixelos-ci/scripts/sign-keys.sh generate
+            bash pixelos-ci/scripts/sign-keys.sh pack "$ROM_ROOT/keys-out/signing-keys.tar.gz"
+          fi
+
+      - name: Upload signing keys
+        if: inputs.stage == 1
+        uses: actions/upload-artifact@v7
+        with:
+          name: signing-keys
+          path: /home/runner/rom/keys-out/signing-keys.tar.gz
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Apply patches and device hooks
+        run: pixelos-ci/scripts/apply-patches.sh
+
+      - name: Prune source checkout
+        run: pixelos-ci/scripts/prune.sh
+
+      # Only a genuinely fresh Stage 1 needs the large Soong-analysis swap.
+      # Later stages and Stage 1 resumed from an earlier run use the 12 GB compile swap.
+      - name: Enable stage-specific disk swap
+        env:
+          STAGE: ${{ inputs.stage }}
+          RESUME_RUN_ID: ${{ inputs.resume_run_id }}
+        run: |
+          if [[ "$STAGE" == "1" && -z "$RESUME_RUN_ID" ]]; then
+            echo "[swap] Fresh Stage 1: requesting 48 GB disk swap for Soong analysis."
+            bash pixelos-ci/scripts/enable-swap.sh 48
+          elif [[ "$STAGE" == "1" ]]; then
+            echo "[swap] Resumed stage 1: requesting 12 GB disk swap in case Soong analysis has to run again."
+            bash pixelos-ci/scripts/enable-swap.sh 12
+          else
+            echo "[swap] Later stage: requesting 4 GB disk swap (siso uses ~6 GB RAM; keep disk for out/)."
+            bash pixelos-ci/scripts/enable-swap.sh 4
+          fi
+
+      # Restore out/ only after source sync and pruning so the source checkout and build cache
+      # do not compete for the runner's limited workspace at the same time.
+      - name: Download previous out/
+        id: dl_try1
+        if: steps.meta.outputs.resume == '1'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: out-stage-${{ steps.meta.outputs.prev }}
+          path: /home/runner/rom/parts
+          run-id: ${{ (inputs.stage == 1 && inputs.resume_run_id) || github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Wait and clear partial download (before attempt 2)
+        if: steps.meta.outputs.resume == '1' && steps.dl_try1.outcome == 'failure'
+        run: |
+          echo "::warning::out-stage download failed; retrying in 60 s (attempt 2/3)"
+          rm -rf /home/runner/rom/parts
+          sleep 60
+
+      - name: Download previous out/ (attempt 2)
+        id: dl_try2
+        if: steps.meta.outputs.resume == '1' && steps.dl_try1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: out-stage-${{ steps.meta.outputs.prev }}
+          path: /home/runner/rom/parts
+          run-id: ${{ (inputs.stage == 1 && inputs.resume_run_id) || github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Wait and clear partial download (before attempt 3)
+        if: steps.meta.outputs.resume == '1' && steps.dl_try1.outcome == 'failure' && steps.dl_try2.outcome == 'failure'
+        run: |
+          echo "::warning::out-stage download failed; retrying in 60 s (attempt 3/3)"
+          rm -rf /home/runner/rom/parts
+          sleep 60
+
+      - name: Download previous out/ (attempt 3)
+        id: dl_try3
+        if: steps.meta.outputs.resume == '1' && steps.dl_try1.outcome == 'failure' && steps.dl_try2.outcome == 'failure'
+        continue-on-error: false
+        uses: actions/download-artifact@v8
+        with:
+          name: out-stage-${{ steps.meta.outputs.prev }}
+          path: /home/runner/rom/parts
+          run-id: ${{ (inputs.stage == 1 && inputs.resume_run_id) || github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Restore out/
+        if: steps.meta.outputs.resume == '1'
+        run: pixelos-ci/scripts/unpack-out.sh
+
+      - name: Build with stage deadline
+        run: |
+          DEADLINE=$(( JOB_START + ${{ inputs.build_minutes }} * 60 ))
+          RESUMED=0
+          [[ "${{ steps.meta.outputs.resume }}" == 1 ]] && RESUMED=1
+          pixelos-ci/scripts/build-stage.sh "$DEADLINE" "$RESUMED" "$BUILD_TARGET"
+
+      - name: Record stage result
+        id: result
+        run: |
+          S=$(cat "$ROM_ROOT/status" 2>/dev/null || echo failed)
+          echo "status=$S" >> "$GITHUB_OUTPUT"
+          if [[ "$S" == done ]]; then echo "done=true" >> "$GITHUB_OUTPUT"; else echo "done=false" >> "$GITHUB_OUTPUT"; fi
+          echo "### Stage $STAGE: $S" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build error logs
+        if: steps.result.outputs.status == 'failed' || failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: error-log-stage-${{ inputs.stage }}
+          path: |
+            /home/runner/rom/src/out/error.log
+            /home/runner/rom/src/out/soong.log
+            /home/runner/rom/diagnostics/mem.log
+            /home/runner/rom/diagnostics/trim-report.txt
+            /home/runner/rom/diagnostics/build.log
+            /home/runner/rom/envsetup-prep.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Pack out/ for next stage
+        if: steps.result.outputs.status == 'timeout' || steps.result.outputs.status == 'failed'
+        run: pixelos-ci/scripts/pack-out.sh
+
+      - name: Upload out/ for next stage
+        if: steps.result.outputs.status == 'timeout' || steps.result.outputs.status == 'failed'
+        uses: actions/upload-artifact@v7
+        with:
+          name: out-stage-${{ inputs.stage }}
+          path: /home/runner/rom/parts
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: ignore
+
+      - name: Fail on build error
+        if: steps.result.outputs.status == 'failed'
+        run: |
+          tail -n 200 "$ROM_ROOT/src/out/error.log" 2>/dev/null || true
+          echo "::error::Build failed. See error-log-stage-$STAGE."
+          exit 1
+
+      - name: Collect ROM package
+        if: steps.result.outputs.status == 'done'
+        run: |
+          mkdir -p "$ROM_ROOT/diagnostics"
+          set -o pipefail
+          pixelos-ci/scripts/collect.sh 2>&1 | tee "$ROM_ROOT/diagnostics/collect.log"
+
+      - name: Add signing keys to the release files
+        if: steps.result.outputs.status == 'done'
+        run: |
+          source pixelos-ci/scripts/env.sh
+          F="$ROM_ROOT/release/${ROM_RELEASE_PREFIX}-keys.tar.gz"
+          cp -f "$ROM_ROOT/keys-out/signing-keys.tar.gz" "$F"
+          ( cd "$ROM_ROOT/release" && sha256sum "$(basename "$F")" >> SHA256SUMS )
+          ls -lh "$ROM_ROOT/release"
+
+      - name: Upload ROM artifact
+        if: steps.result.outputs.status == 'done'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ROM-RMX2020
+          path: /home/runner/rom/release
+          compression-level: 0
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.result.outputs.status == 'done'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source pixelos-ci/scripts/env.sh
+          TAG="${ROM_RELEASE_PREFIX}-$(date -u +%Y%m%d)-${GITHUB_RUN_ID}"
+          # GitHub release assets are limited to 2 GiB; larger files stay in the run artifact only.
+          ASSETS=(); SKIPPED=""
+          for f in "$ROM_ROOT"/release/*; do
+            if (( $(stat -c %s "$f") <= 2147483648 )); then ASSETS+=("$f"); else SKIPPED+=" $(basename "$f")"; fi
+          done
+          [[ -n "$SKIPPED" ]] && echo "::warning::Not attached to the release (over 2 GiB):${SKIPPED}. Download from the run artifact."
+          gh release create "$TAG" "${ASSETS[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "PixelOS 17 for Realme C3 / Narzo 10A (RMX2020) - $(date -u +%Y-%m-%d)" \
+            --notes "Unofficial userdebug PixelOS 17 build for RMX2020. Built from PixelOS manifest ${MANIFEST_BRANCH}, lunch target ${LUNCH_TARGET}, make target ${BUILD_TARGET}. Uses throwaway signing keys: keep the keys file to sign future updates with the same key, or wipe when flashing a build signed with new keys. Back up device data and critical partitions before flashing."

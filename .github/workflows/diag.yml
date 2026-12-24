@@ -1,0 +1,76 @@
+name: Diagnose source disk usage
+run-name: Diagnose source disk usage (RMX2020)
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_branch:
+        description: "Manifest branch/tag override (blank = seventeen from scripts/env.sh)"
+        type: string
+        default: ""
+        required: false
+
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 210
+    env:
+      ROM_ROOT: /home/runner/rom
+      ROM_VERSION: "17.0"
+      DEVICE: RMX2020
+      MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
+      KEEP_GIT: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: pixelos-ci
+      - name: Make helper scripts executable
+        run: chmod +x pixelos-ci/scripts/*.sh pixelos-ci/scripts/*.py
+      - run: pixelos-ci/scripts/free-space.sh
+      - name: Create compressed ROM workspace
+        run: pixelos-ci/scripts/disk-setup.sh /home/runner/rom
+      - run: |
+          pixelos-ci/scripts/setup-runner.sh
+          echo "REPO_DIR=$GITHUB_WORKSPACE/pixelos-ci" >> "$GITHUB_ENV"
+      - name: Repo sync
+        id: sync
+        run: pixelos-ci/scripts/sync.sh
+      - name: Disk inventory
+        if: always()
+        run: |
+          REPORT="$RUNNER_TEMP/disk-inventory.txt"
+          {
+            date -Is
+            df -hT / /mnt /home/runner/rom 2>&1
+            df -i / /mnt /home/runner/rom 2>&1
+            free -h
+            swapon --show 2>&1
+            sudo btrfs filesystem usage -b /home/runner/rom 2>&1
+            sudo btrfs filesystem df -b /home/runner/rom 2>&1
+            if [[ -d /home/runner/rom/src ]]; then
+              cd /home/runner/rom/src
+              echo "== .repo"
+              du -sh .repo .repo/* 2>/dev/null || true
+              echo "== largest project objects"
+              du -s .repo/project-objects/* .repo/project-objects/*/* 2>/dev/null | sort -rn | head -40 || true
+              echo "== largest checkout directories"
+              for d in prebuilts prebuilts/* prebuilts/*/* prebuilts/clang/host/linux-x86/* external/* kernel/* device/*/* cts packages/*; do
+                [ -d "$d" ] && du -s --apparent-size --exclude=.git "$d"
+              done 2>/dev/null | sort -rn | head -80 || true
+            else
+              echo "Source checkout directory was not created."
+            fi
+            echo "== last repo sync output"
+            tail -n 160 "$RUNNER_TEMP/repo-sync-stage-0.log" 2>/dev/null || true
+          } > "$REPORT" 2>&1
+          cat "$REPORT"
+      - name: Upload disk inventory
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: disk-inventory
+          path: |
+            ${{ runner.temp }}/disk-inventory.txt
+            ${{ runner.temp }}/repo-sync-stage-0.log
+          if-no-files-found: ignore
+          retention-days: 7

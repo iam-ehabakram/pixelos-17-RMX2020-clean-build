@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remote name="gh" fetch="https://github.com" />
+
+  <!-- Realme C3 / Narzo 10A (RMX2020) device sources -->
+  <project path="device/realme/RMX2020"
+           name="szyryjn911/android_device_realme_RMX2020"
+           remote="gh" revision="pixelos-17" />
+  <project path="kernel/realme/RMX2020"
+           name="szyryjn911/android_kernel_realme_RMX2020"
+           remote="gh" revision="17.0" />
+  <project path="vendor/realme/RMX2020"
+           name="szyryjn911/proprietary_vendor_realme_RMX2020"
+           remote="gh" revision="seventeen" />
+  <project path="vendor/realme/RMX2020-ims"
+           name="szyryjn911/proprietary_vendor_realme_RMX2020-ims"
+           remote="gh" revision="seventeen" />
+
+  <!-- MediaTek common trees (szyryjn911 build setup uses the yaap forks) -->
+  <project path="hardware/mediatek"
+           name="yaap/hardware_mediatek"
+           remote="gh" revision="seventeen" />
+  <project path="device/mediatek/sepolicy_vndr"
+           name="yaap/device_mediatek_sepolicy_vndr"
+           remote="gh" revision="seventeen" />
+</manifest>

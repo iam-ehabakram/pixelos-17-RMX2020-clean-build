@@ -1,0 +1,175 @@
+name: Build PixelOS 17 (RMX2020)
+run-name: Build PixelOS 17 for RMX2020${{ inputs.resume_run_id && format(' (resume {0})', inputs.resume_run_id) || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_branch:
+        description: "PixelOS manifest branch or tag"
+        type: string
+        default: "seventeen"
+        required: true
+      lunch_target:
+        description: "Lunch combo override (blank = auto from build/release/aconfig)"
+        type: string
+        default: ""
+        required: false
+      build_target:
+        description: "Make target override (blank = pixelos)"
+        type: string
+        default: ""
+        required: false
+      keys_release_tag:
+        description: "Signing: tag of an earlier release whose *-keys.tar.gz to reuse (blank = new keys, or the resumed run's)"
+        type: string
+        default: ""
+        required: false
+      keep_git:
+        description: "Keep .repo project object databases (uses more disk)"
+        type: boolean
+        default: false
+      resume_run_id:
+        description: "Resume: run ID of an earlier Build run whose out-stage-N artifact to continue from (blank = fresh build)"
+        type: string
+        default: ""
+        required: false
+      resume_manifest_run_id:
+        description: "Resume (optional): run ID holding the pinned-manifest artifact, if different from resume_run_id"
+        type: string
+        default: ""
+        required: false
+      resume_from_stage:
+        description: "Resume: N of that run's out-stage-N artifact (last successful stage)"
+        type: string
+        default: "1"
+        required: false
+
+permissions:
+  actions: read
+  contents: write
+  statuses: write
+
+concurrency:
+  group: rmx2020-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  stage1:
+    uses: ./.github/workflows/stage.yml
+    with:
+      stage: 1
+      manifest_branch: ${{ inputs.manifest_branch }}
+      lunch_target: ${{ inputs.lunch_target }}
+      build_target: ${{ inputs.build_target }}
+      keys_release_tag: ${{ inputs.keys_release_tag }}
+      keep_git: ${{ inputs.keep_git }}
+      resume_run_id: ${{ inputs.resume_run_id }}
+      resume_from_stage: ${{ inputs.resume_from_stage }}
+      resume_manifest_run_id: ${{ inputs.resume_manifest_run_id }}
+  stage2:
+    needs: stage1
+    if: needs.stage1.outputs.done != 'true'
+    uses: ./.github/workflows/stage.yml
+    with:
+      stage: 2
+      manifest_branch: ${{ inputs.manifest_branch }}
+      lunch_target: ${{ inputs.lunch_target }}
+      build_target: ${{ inputs.build_target }}
+      keys_release_tag: ${{ inputs.keys_release_tag }}
+      keep_git: ${{ inputs.keep_git }}
+      resume_run_id: ${{ inputs.resume_run_id }}
+      resume_from_stage: ${{ inputs.resume_from_stage }}
+      resume_manifest_run_id: ${{ inputs.resume_manifest_run_id }}
+  stage3:
+    needs: stage2
+    if: needs.stage2.outputs.done != 'true'
+    uses: ./.github/workflows/stage.yml
+    with:
+      stage: 3
+      manifest_branch: ${{ inputs.manifest_branch }}
+      lunch_target: ${{ inputs.lunch_target }}
+      build_target: ${{ inputs.build_target }}
+      keys_release_tag: ${{ inputs.keys_release_tag }}
+      keep_git: ${{ inputs.keep_git }}
+      resume_run_id: ${{ inputs.resume_run_id }}
+      resume_from_stage: ${{ inputs.resume_from_stage }}
+      resume_manifest_run_id: ${{ inputs.resume_manifest_run_id }}
+  stage4:
+    needs: stage3
+    if: needs.stage3.outputs.done != 'true'
+    uses: ./.github/workflows/stage.yml
+    with:
+      stage: 4
+      manifest_branch: ${{ inputs.manifest_branch }}
+      lunch_target: ${{ inputs.lunch_target }}
+      build_target: ${{ inputs.build_target }}
+      keys_release_tag: ${{ inputs.keys_release_tag }}
+      keep_git: ${{ inputs.keep_git }}
+      resume_run_id: ${{ inputs.resume_run_id }}
+      resume_from_stage: ${{ inputs.resume_from_stage }}
+      resume_manifest_run_id: ${{ inputs.resume_manifest_run_id }}
+  stage5:
+    needs: stage4
+    if: needs.stage4.outputs.done != 'true'
+    uses: ./.github/workflows/stage.yml
+    with:
+      stage: 5
+      manifest_branch: ${{ inputs.manifest_branch }}
+      lunch_target: ${{ inputs.lunch_target }}
+      build_target: ${{ inputs.build_target }}
+      keys_release_tag: ${{ inputs.keys_release_tag }}
+      keep_git: ${{ inputs.keep_git }}
+      resume_run_id: ${{ inputs.resume_run_id }}
+      resume_from_stage: ${{ inputs.resume_from_stage }}
+      resume_manifest_run_id: ${{ inputs.resume_manifest_run_id }}
+  stage6:
+    needs: stage5
+    if: needs.stage5.outputs.done != 'true'
+    uses: ./.github/workflows/stage.yml
+    with:
+      stage: 6
+      manifest_branch: ${{ inputs.manifest_branch }}
+      lunch_target: ${{ inputs.lunch_target }}
+      build_target: ${{ inputs.build_target }}
+      keys_release_tag: ${{ inputs.keys_release_tag }}
+      keep_git: ${{ inputs.keep_git }}
+      resume_run_id: ${{ inputs.resume_run_id }}
+      resume_from_stage: ${{ inputs.resume_from_stage }}
+      resume_manifest_run_id: ${{ inputs.resume_manifest_run_id }}
+  stage7:
+    needs: stage6
+    if: needs.stage6.outputs.done != 'true'
+    uses: ./.github/workflows/stage.yml
+    with:
+      stage: 7
+      manifest_branch: ${{ inputs.manifest_branch }}
+      lunch_target: ${{ inputs.lunch_target }}
+      build_target: ${{ inputs.build_target }}
+      keys_release_tag: ${{ inputs.keys_release_tag }}
+      keep_git: ${{ inputs.keep_git }}
+      resume_run_id: ${{ inputs.resume_run_id }}
+      resume_from_stage: ${{ inputs.resume_from_stage }}
+      resume_manifest_run_id: ${{ inputs.resume_manifest_run_id }}
+  stage8:
+    needs: stage7
+    if: needs.stage7.outputs.done != 'true'
+    uses: ./.github/workflows/stage.yml
+    with:
+      stage: 8
+      manifest_branch: ${{ inputs.manifest_branch }}
+      lunch_target: ${{ inputs.lunch_target }}
+      build_target: ${{ inputs.build_target }}
+      keys_release_tag: ${{ inputs.keys_release_tag }}
+      keep_git: ${{ inputs.keep_git }}
+      resume_run_id: ${{ inputs.resume_run_id }}
+      resume_from_stage: ${{ inputs.resume_from_stage }}
+      resume_manifest_run_id: ${{ inputs.resume_manifest_run_id }}
+
+  incomplete:
+    needs: stage8
+    if: needs.stage8.result == 'success' && needs.stage8.outputs.done != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          echo "::error::PixelOS did not finish within 8 build stages. The final out/ artifact is available as out-stage-8."
+          exit 1
