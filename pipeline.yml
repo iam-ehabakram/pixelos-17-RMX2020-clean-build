@@ -6,14 +6,18 @@
 #   - a cache volume can be at most 128g (the upload is rejected above that:
 #     "`size` must be no more than 128g"), so the source tree can never live on
 #     one: the PixelOS 17 tree alone is 151G.
-#   - the job volume is 158G, so the tree plus a ~98G out/ never fits together.
-# Build #4 filled a 120g volume (116G usable) to zero at 99%, so out/ takes the
-# full 128g the platform allows: about 124G usable, roughly 8G more.
-# Therefore out/ goes on the biggest cache volume allowed and the tree stays on
-# the job volume, which leaves only about 7G free on /android. build.sh's
-# free-space gate is set to 4G to match, and the build itself writes to /out
-# (KERNEL_OBJ included), so the tree only needs incidental headroom.
-# Nothing is trimmed: .repo and every .git stay intact.
+#   - the job volume is 158G, so the tree plus a ~113G out/ never fits together.
+# Build #4 filled the 116G out/ volume at 99%: "No space left on device" while
+# staging target_files, with only 7G left on the job volume at the same moment.
+# So out/ takes the full 128g the platform allows (about 116G usable) and the
+# tree stays on the job volume, and build.sh buys the rest of the room: it drops
+# the .repo git packs after the sync (about 30G the build never reads, with
+# `repo manifest -r` run before and after the trim to prove it still works) and
+# then moves out/target/product onto the job volume. The free-space gate in
+# build.sh is 4G on the job volume, and the build itself writes to /out, so the
+# tree only needs incidental headroom.
+# No working tree is trimmed and .repo/repo, .repo/manifests and every project's
+# .git stay: only the packs go.
 steps:
   - label: "PixelOS 17 RMX2020 (linux-large 8 vCPU / 32 GB)"
     key: "build"
@@ -32,6 +36,7 @@ steps:
       - "artifacts/dtbo.img"
       - "artifacts/SHA256SUMS.txt"
       - "artifacts/MD5SUMS.txt"
+      - "artifacts/manifest-pinned.xml"
       - "artifacts/diagnostics.txt"
       - "artifacts/run.log"
     command: |
