@@ -3,11 +3,16 @@
 # ubuntu:24.04 container.
 #
 # Two things this script learned the hard way, both now built in:
-#   - the source tree is never trimmed: .repo and every .git stay, because
-#     `repo manifest -r` in the packaging stage needs the repo tool, the
-#     manifests and every project's git HEAD;
-#   - out/ cannot share the 158G job volume with a 129G tree, so OUT_DIR points
-#     at /out, a Buildkite cache volume of its own (see pipeline.yml).
+#   - the working trees are never trimmed, and .repo/repo, .repo/manifests and
+#     every project's .git (HEAD, refs, config) stay, because `repo manifest -r`
+#     in the packaging stage needs all of them; only the git packs go;
+#   - out/ cannot share the 158G job volume with a 148G tree, so OUT_DIR points
+#     at /out, a Buildkite cache volume of its own (see pipeline.yml);
+#   - even so, a PixelOS 17 out/ needs more than the 116G that volume has, and
+#     build #4 died at 99% on "No space left on device" while staging the
+#     target files. Two things buy the room: the git packs in .repo (about 30G,
+#     never read by the build) go after the sync, and the product dir moves to
+#     the job volume the packs freed. Neither touches a working tree.
 # zram is set up before lunch as compressed swap: the container has to be
 # started with --privileged for that to be possible at all.
 set -eo pipefail
@@ -40,6 +45,8 @@ on_exit() {
     grep -E '^=== (stage|sync watchdog|build watchdog)' /artifacts/run.log 2>/dev/null | tail -n 40 || true
     echo "=== biggest directories:"
     du -sh /android/* 2>/dev/null | sort -h | tail -n 12 || true
+    echo "=== out/ volume breakdown:"
+    du -sBG /out/* 2>/dev/null | sort -n | tail -n 12 || true
     echo "=== last 60 lines of the build output:"
     tail -n 60 /artifacts/build.log 2>/dev/null || true
     echo "=== last 200 lines of the run log:"
@@ -101,11 +108,55 @@ kill "$WATCH" 2>/dev/null || true
 if [ "$sync_rc" -ne 0 ]; then echo "=== repo sync exited $sync_rc"; df -h /android; exit "$sync_rc"; fi
 echo "=== disk after sync"; df -h /android
 
-stage "measure the synced tree (nothing is deleted)"
+stage "measure the synced tree"
 cd /android
-du -sh /android /android/.repo 2>/dev/null || true
-echo "=== nothing pruned at this stage: the working trees, every .git pointer and .repo are all still in place"
+du -sBG /android/.repo 2>/dev/null || true
 echo "=== .repo/repo/repo present:"; ls -l .repo/repo/repo 2>/dev/null || echo "MISSING .repo/repo/repo"
+
+stage "trim .repo git packs (no working tree is touched)"
+# The build reads the working trees, not the git history. What it does read is
+# `repo manifest -r`, which build/make calls late to write build-manifest.xml: it
+# needs the repo tool, the manifests and each project's HEAD, and none of those
+# live in project-objects. So the packs go and everything else stays.
+# build/, vendor/, device/ and frameworks/base keep their packs anyway: that is
+# where the version-stamping makefiles run git commands during the build.
+cd /android
+if [ ! -d .repo/project-objects ]; then
+  echo "=== no .repo/project-objects, nothing to trim"
+else
+  .repo/repo/repo manifest -r -o /artifacts/manifest-pinned.xml \
+    || { echo "=== repo manifest -r failed before the trim: stopping"; exit 87; }
+  echo "=== pinned manifest saved: $(grep -c '<project' /artifacts/manifest-pinned.xml 2>/dev/null || echo '?') projects"
+  before=$(df -BG --output=avail /android | tail -n 1 | tr -dc '0-9')
+  kept=0; dropped=0
+  for d in .repo/project-objects/*; do
+    [ -e "$d" ] || continue
+    rel=${d#.repo/project-objects/}; rel=${rel%.git}
+    case "$rel" in
+      */build|*/build/*|*/vendor/*|*/device/*|*/frameworks/base)
+        kept=$((kept+1)); continue ;;
+    esac
+    rm -rf "$d"; dropped=$((dropped+1))
+  done
+  after=$(df -BG --output=avail /android | tail -n 1 | tr -dc '0-9')
+  echo "=== dropped the packs of $dropped projects, kept $kept (build, vendor, device, frameworks/base)"
+  echo "=== /android free: ${before}G -> ${after}G" >&3
+  for f in .repo/repo/repo .repo/manifests/manifest.xml; do
+    [ -e "$f" ] || { echo "=== MISSING $f after the trim: stopping before the compile"; exit 88; }
+  done
+  if .repo/repo/repo manifest -r -o /tmp/manifest-after-trim.xml; then
+    if diff -q <(grep -o 'revision="[0-9a-f]\{7,\}"' /artifacts/manifest-pinned.xml | sort) \
+                <(grep -o 'revision="[0-9a-f]\{7,\}"' /tmp/manifest-after-trim.xml | sort) >/dev/null; then
+      echo "=== repo manifest -r still resolves every HEAD, and the pinned manifest is identical"
+    else
+      echo "=== WARNING: the pinned manifest changed after the trim"
+    fi
+  else
+    echo "=== repo manifest -r broke after the trim: the packs are needed, stopping before the compile"
+    exit 88
+  fi
+fi
+echo "=== working trees, .git pointers, .repo/repo and .repo/manifests are all still in place"
 
 stage "clone the device, kernel and vendor trees"
 for spec in \
@@ -185,6 +236,22 @@ if [ "${OUT_FREE_G:-0}" -lt 85 ]; then
   exit 92
 fi
 echo "=== headroom is fine, going into the build" >&3
+
+stage "put the product output on the job volume"
+# build #4 filled the out/ volume at 99% while staging target_files and the images.
+# The packs the stage above dropped leave the job volume with room, so the product
+# dir moves there through a symlink: the build still sees the relative path
+# out/target/product/RMX2020, which is what fsgen and siso need to see.
+rm -rf /out/target/product
+mkdir -p /out/target
+AFREE=$(df -BG --output=avail /android | tail -n 1 | tr -dc '0-9')
+if [ "${AFREE:-0}" -ge 30 ]; then
+  mkdir -p /android/out-product
+  ln -sfn /android/out-product /out/target/product
+  echo "=== out/target/product -> /android/out-product (${AFREE}G free on the job volume)" >&3
+else
+  echo "=== only ${AFREE:-0}G free on the job volume: out/target/product stays on the out/ volume" >&3
+fi
 
 stage "lunch and build"
 cd /android
@@ -315,8 +382,19 @@ lunch "custom_RMX2020-${RELEASE_TAG}-userdebug"
         echo "=== cleared stale sbox temp dirs: out/ free ${sbox_before}G -> ${sbox_after}G"
       fi
     fi
+    # Where the out/ volume actually goes, once, while there is still room to act on it.
+    if [ "${OUT_DU_DONE:-0}" -eq 0 ] && [ "${avail:-999}" -lt 60 ]; then
+      echo "=== out/ breakdown at ${avail}G free:"
+      du -sBG /out/* 2>/dev/null | sort -n | tail -n 10
+      echo "=== job volume product dir: $(du -sBG /android/out-product 2>/dev/null | cut -f1)"
+      OUT_DU_DONE=1
+    fi
     if [ "${avail:-999}" -lt 3 ]; then
       echo "=== under 3G free on the out/ volume, stopping the build so the log survives"
+      df -h /out /android; pkill -f soong_ui || true; pkill -f ninja || true
+    fi
+    if [ "${aavail:-999}" -lt 3 ]; then
+      echo "=== under 3G free on the job volume, stopping the build so the log survives"
       df -h /out /android; pkill -f soong_ui || true; pkill -f ninja || true
     fi
   done ) &
