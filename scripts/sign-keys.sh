@@ -19,9 +19,9 @@ case "$cmd" in
       base="$ROM_KEYS_DIR/$x"
       key="$base.key.pem"
       log="$base.log"
-      if ! openssl genrsa -f4 2048 -out "$key" >"$log" 2>&1; then
+      if ! openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$key" >"$log" 2>&1; then
         cat "$log"; rm -f "$key" "$log"
-        echo "::error::openssl genrsa failed for $x"; exit 1
+        echo "::error::openssl genpkey failed for $x"; exit 1
       fi
       if ! openssl req -new -x509 -sha256 -key "$key" -out "$base.x509.pem" \
              -days 10000 -subj "$subject" >>"$log" 2>&1; then
