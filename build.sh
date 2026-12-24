@@ -132,8 +132,11 @@ else
   for d in .repo/project-objects/*; do
     [ -e "$d" ] || continue
     rel=${d#.repo/project-objects/}; rel=${rel%.git}
+    # Project names in this manifest are AOSP-style: platform/build,
+    # platform/frameworks/base, PixelOS-AOSP/platform_vendor_pixelos. Match on
+    # the substring so both shapes keep their packs.
     case "$rel" in
-      */build|*/build/*|*/vendor/*|*/device/*|*/frameworks/base)
+      *vendor*|*device*|*build*|*frameworks/base*)
         kept=$((kept+1)); continue ;;
     esac
     rm -rf "$d"; dropped=$((dropped+1))
@@ -245,7 +248,10 @@ stage "put the product output on the job volume"
 rm -rf /out/target/product
 mkdir -p /out/target
 AFREE=$(df -BG --output=avail /android | tail -n 1 | tr -dc '0-9')
-if [ "${AFREE:-0}" -ge 30 ]; then
+# The product dir is about 25G. If the trim did not leave that much, the move is
+# still worth it: the alternative is the same failure one stage later, and this
+# one leaves the numbers in the log. Below 15G there is nothing to gain.
+if [ "${AFREE:-0}" -ge 15 ]; then
   mkdir -p /android/out-product
   ln -sfn /android/out-product /out/target/product
   echo "=== out/target/product -> /android/out-product (${AFREE}G free on the job volume)" >&3
